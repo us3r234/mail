@@ -239,6 +239,7 @@ const PER_DEVICE_ACCOUNT_SETTINGS: &[&str] = &[
     "keepOnServer",
     "checkInterval",
     "push",
+    "notifications",
     "security",
 ];
 
@@ -1518,6 +1519,7 @@ fn merged_account_settings(current: &AccountSettings, synced: &AccountSettings) 
         keep_on_server: current.keep_on_server,
         check_interval: current.check_interval,
         push: current.push,
+        notifications: current.notifications,
         security: current.security.clone(),
         ..synced.clone()
     };

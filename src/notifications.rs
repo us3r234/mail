@@ -1010,6 +1010,9 @@ fn dispatch_through(
                     let now_enabled = notifications_enabled(&core).await;
                     if enabled && !now_enabled {
                         withdraw(&core, host.as_deref(), Withdraw::All).await;
+                    } else {
+                        // An account just set to Off takes its notifications back.
+                        withdraw(&core, host.as_deref(), Withdraw::Stale).await;
                     }
                     if now_enabled
                         && !enabled

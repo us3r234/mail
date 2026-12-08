@@ -513,6 +513,43 @@ impl KeepOnServer {
     }
 }
 
+/// Which of an account's new mail raises a notification and counts on the
+/// app icon's badge. `App` follows the app's notification setting
+/// (`Settings::notification_scope`); the rest replace it for this account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountNotifications {
+    #[default]
+    App,
+    /// Mail that lands in the Important tab.
+    Important,
+    /// Every incoming Inbox message.
+    All,
+    /// None: the account never notifies, and its mail stays off the badge.
+    Off,
+}
+
+impl AccountNotifications {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Important => "important",
+            Self::All => "all",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        match value {
+            "app" => Some(Self::App),
+            "important" => Some(Self::Important),
+            "all" => Some(Self::All),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// How often an account checks for new mail (#251).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -594,6 +631,11 @@ pub struct AccountSettings {
     /// listen either.
     #[serde(default = "push_default")]
     pub push: bool,
+    /// Which of the account's new mail notifies. Each device keeps its own,
+    /// as it does `check_interval`. A choice from a newer version follows
+    /// the app rather than failing the whole account to load.
+    #[serde(default, deserialize_with = "lenient_account_notifications")]
+    pub notifications: AccountNotifications,
     /// Copies every message written from the account starts with, whichever
     /// sender identity it's from (#252).
     #[serde(default)]
@@ -619,6 +661,18 @@ pub struct AccountSettings {
     /// `mail_history`.
     #[serde(default)]
     pub unsynced_folders: std::collections::BTreeSet<String>,
+}
+
+fn lenient_account_notifications<'de, D>(deserializer: D) -> Result<AccountNotifications, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(AccountNotifications::from_storage)
+        .unwrap_or_default())
 }
 
 const fn plain_text_replies_default() -> bool {
@@ -648,6 +702,7 @@ impl AccountSettings {
             subscribed_folders_only: false,
             check_interval: CheckInterval::App,
             push: push_default(),
+            notifications: AccountNotifications::App,
             folder_roles: std::collections::BTreeMap::new(),
             hidden_folders: std::collections::BTreeSet::new(),
             unsynced_folders: std::collections::BTreeSet::new(),
@@ -682,6 +737,29 @@ mod account_settings_tests {
 
     const MINIMAL_SETTINGS: &str =
         r#"{"connection":{"incomingSecurity":"tls","smtpSecurity":"starttls"}}"#;
+
+    #[test]
+    fn notifications_default_to_the_app_and_tolerate_unknown_values() {
+        let settings: AccountSettings = serde_json::from_str(MINIMAL_SETTINGS).unwrap();
+        assert_eq!(settings.notifications, AccountNotifications::App);
+        for (stored, choice) in [
+            (r#""off""#, AccountNotifications::Off),
+            (r#""all""#, AccountNotifications::All),
+            (r#""sometimes""#, AccountNotifications::App),
+            ("null", AccountNotifications::App),
+            ("7", AccountNotifications::App),
+        ] {
+            let json =
+                MINIMAL_SETTINGS.replacen('{', &format!(r#"{{"notifications":{stored},"#), 1);
+            let settings: AccountSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.notifications, choice, "{stored}");
+        }
+        let mut settings: AccountSettings = serde_json::from_str(MINIMAL_SETTINGS).unwrap();
+        settings.notifications = AccountNotifications::Off;
+        let restored: AccountSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.notifications, AccountNotifications::Off);
+    }
 
     #[test]
     fn keep_on_server_defaults_to_always_and_survives_serialization() {

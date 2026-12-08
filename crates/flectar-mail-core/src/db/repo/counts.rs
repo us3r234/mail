@@ -433,8 +433,15 @@ pub fn mailbox_badge_counts(
 /// The unread mail in the Inboxes that new-mail notifications cover, as the
 /// sidebar counts it, for the badge on the app icon: all of it with the
 /// "all" scope, the chosen tabs' with "tabs", and otherwise the Important
-/// tab's, as notifications fall back to.
-pub fn notified_unread(badges: &[MailboxBadgeCounts], settings: &Settings) -> i64 {
+/// tab's, as notifications fall back to. An account with a notification
+/// choice of its own (`choices`) counts by it instead, and one set to Off
+/// counts none.
+pub fn notified_unread(
+    badges: &[MailboxBadgeCounts],
+    settings: &Settings,
+    choices: &std::collections::BTreeMap<i64, crate::models::AccountNotifications>,
+) -> i64 {
+    use crate::models::AccountNotifications;
     let tabs = settings
         .notification_tabs
         .iter()
@@ -442,10 +449,18 @@ pub fn notified_unread(badges: &[MailboxBadgeCounts], settings: &Settings) -> i6
         .collect::<std::collections::BTreeSet<_>>();
     badges
         .iter()
-        .map(|counts| match settings.notification_scope.as_str() {
-            "all" => counts.inbox,
-            "tabs" => tabs.iter().map(|tab| tab_unread(counts, tab)).sum(),
-            _ => counts.important,
+        .map(|counts| {
+            match choices.get(&counts.account_id).copied().unwrap_or_default() {
+                AccountNotifications::Off => return 0,
+                AccountNotifications::All => return counts.inbox,
+                AccountNotifications::Important => return counts.important,
+                AccountNotifications::App => {}
+            }
+            match settings.notification_scope.as_str() {
+                "all" => counts.inbox,
+                "tabs" => tabs.iter().map(|tab| tab_unread(counts, tab)).sum(),
+                _ => counts.important,
+            }
         })
         .sum()
 }
@@ -486,10 +501,10 @@ mod tests {
         let badges = [counts(1, 10, 6, 1), counts(2, 20, 5, 2)];
         let mut settings = Settings::default();
         assert_eq!(settings.notification_scope, "important");
-        assert_eq!(notified_unread(&badges, &settings), 11);
+        assert_eq!(notified_unread(&badges, &settings, &Default::default()), 11);
 
         settings.notification_scope = "all".into();
-        assert_eq!(notified_unread(&badges, &settings), 30);
+        assert_eq!(notified_unread(&badges, &settings, &Default::default()), 30);
 
         // A tab chosen twice counts once; unknown keys count nothing.
         settings.notification_scope = "tabs".into();
@@ -498,13 +513,43 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        assert_eq!(notified_unread(&badges, &settings), 2 * 4 + 1 + 2);
+        assert_eq!(
+            notified_unread(&badges, &settings, &Default::default()),
+            2 * 4 + 1 + 2
+        );
 
         // A scope from a newer version falls back to Important, as
         // notifications do.
         settings.notification_scope = "starred".into();
-        assert_eq!(notified_unread(&badges, &settings), 11);
-        assert_eq!(notified_unread(&[], &settings), 0);
+        assert_eq!(notified_unread(&badges, &settings, &Default::default()), 11);
+        assert_eq!(notified_unread(&[], &settings, &Default::default()), 0);
+    }
+
+    #[test]
+    fn the_app_icon_counts_each_account_by_its_own_choice() {
+        use crate::models::AccountNotifications;
+        let counts = |account_id, inbox, important| MailboxBadgeCounts {
+            account_id,
+            inbox,
+            important,
+            ..Default::default()
+        };
+        let badges = [counts(1, 10, 6), counts(2, 20, 5), counts(3, 40, 30)];
+        let settings = Settings::default();
+        // Account 1 follows the app (Important), 2 counts everything, 3 none.
+        let choices = [
+            (2, AccountNotifications::All),
+            (3, AccountNotifications::Off),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(notified_unread(&badges, &settings, &choices), 6 + 20);
+        let choices = [(1, AccountNotifications::Important)].into_iter().collect();
+        let all = Settings {
+            notification_scope: "all".into(),
+            ..Settings::default()
+        };
+        assert_eq!(notified_unread(&badges, &all, &choices), 6 + 20 + 40);
     }
 
     fn test_db() -> Connection {

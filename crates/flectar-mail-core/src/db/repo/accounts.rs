@@ -253,6 +253,45 @@ pub fn set_settings(conn: &Connection, id: i64, settings: &AccountSettings) -> R
     Ok(())
 }
 
+/// Each account's notification choice, by account id, read straight from
+/// its settings so the notification and badge paths stay cheap. A missing or
+/// unknown value follows the app's setting.
+pub fn notification_choices(
+    conn: &Connection,
+) -> Result<std::collections::BTreeMap<i64, AccountNotifications>> {
+    let mut stmt =
+        conn.prepare("SELECT id, json_extract(settings_json, '$.notifications') FROM accounts")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut choices = std::collections::BTreeMap::new();
+    for row in rows {
+        let (id, value) = row?;
+        let choice = value
+            .as_deref()
+            .and_then(AccountNotifications::from_storage)
+            .unwrap_or_default();
+        choices.insert(id, choice);
+    }
+    Ok(choices)
+}
+
+/// One account's notification choice (see [`notification_choices`]).
+pub fn notification_choice(conn: &Connection, id: i64) -> Result<AccountNotifications> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(settings_json, '$.notifications') FROM accounts WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(value
+        .as_deref()
+        .and_then(AccountNotifications::from_storage)
+        .unwrap_or_default())
+}
+
 /// Give an account the name lists of accounts show for it, or take its name
 /// away with `None`. See [`Account::name`].
 pub fn set_name(conn: &Connection, id: i64, name: Option<&str>) -> Result<()> {
@@ -637,6 +676,41 @@ pub fn reorder(conn: &mut Connection, source_id: i64, target_id: i64, after: boo
 mod tests {
     use super::*;
     use crate::db::testutil::account_settings as settings;
+
+    #[test]
+    fn notification_choices_read_each_account_and_default_to_the_app() {
+        let conn = crate::db::testutil::conn();
+        crate::db::testutil::seed_account(&conn);
+        assert_eq!(
+            notification_choice(&conn, 1).unwrap(),
+            AccountNotifications::App
+        );
+        let mut config = get_config(&conn, 1).unwrap().unwrap();
+        config.settings.notifications = AccountNotifications::Off;
+        set_settings(&conn, 1, &config.settings).unwrap();
+        assert_eq!(
+            notification_choice(&conn, 1).unwrap(),
+            AccountNotifications::Off
+        );
+        assert_eq!(
+            notification_choices(&conn).unwrap().get(&1),
+            Some(&AccountNotifications::Off)
+        );
+        // A value from a newer version follows the app.
+        conn.execute(
+            "UPDATE accounts SET settings_json = json_set(settings_json, '$.notifications', 'sometimes')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            notification_choice(&conn, 1).unwrap(),
+            AccountNotifications::App
+        );
+        assert_eq!(
+            notification_choice(&conn, 99).unwrap(),
+            AccountNotifications::App
+        );
+    }
 
     #[test]
     fn deleting_an_account_drops_its_search_entries() {

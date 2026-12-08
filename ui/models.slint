@@ -419,6 +419,9 @@ export struct AccountRow {
     check_interval: string,
     // IMAP and JMAP: the server tells of new mail as it arrives.
     push: bool,
+    // Which new mail notifies: "app" as Settings has it, "important",
+    // "all" or "off".
+    notifications: string,
     // IMAP, POP3 and JMAP: how long to wait for the account's servers, in
     // seconds, as "30", "60", "120" or "300".
     server_timeout: string,

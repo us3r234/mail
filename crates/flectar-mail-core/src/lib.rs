@@ -2084,6 +2084,30 @@ impl Core {
             .await
     }
 
+    /// Choose which of an account's new mail notifies and counts on the app
+    /// icon's badge. Nothing about syncing changes, so the account's work
+    /// goes on as it was.
+    pub async fn set_account_notifications(
+        &self,
+        account_id: i64,
+        choice: AccountNotifications,
+    ) -> Result<()> {
+        // Notifications read the choice from the database, so the account's
+        // sync isn't told: handing it new settings would start a check or
+        // reopen folder backfills for nothing. It never writes its copy back.
+        self.db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let mut config = repo::accounts::get_config(&tx, account_id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
+                config.settings.notifications = choice;
+                repo::accounts::set_settings(&tx, account_id, &config.settings)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Set how long an IMAP, POP3 or JMAP account waits for its servers
     /// before it gives up, in seconds, one of [`net::timeouts::CHOICES`]
     /// (#252). The account's work starts over, so every connection and wait
@@ -12239,8 +12263,9 @@ impl Core {
         self.db
             .read(move |conn| {
                 let badges = repo::counts::mailbox_badge_counts(conn, grouping)?;
+                let choices = repo::accounts::notification_choices(conn)?;
                 Ok(Some((
-                    repo::counts::notified_unread(&badges, &settings),
+                    repo::counts::notified_unread(&badges, &settings, &choices),
                     grouping,
                 )))
             })

@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use crate::models::{Settings, now_ms, roles};
+use crate::models::{AccountNotifications, Settings, now_ms, roles};
 use crate::sync::ingest::CHIME_RECENT_MS;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::BTreeMap;
@@ -537,13 +537,22 @@ fn decide(
     if !still_new(conn, item.message_id)? {
         return Ok(Decision::Suppress("read or moved"));
     }
+    let choice = super::accounts::notification_choice(conn, item.account_id)?;
+    if choice == AccountNotifications::Off {
+        return Ok(Decision::Suppress("notifications are off for the account"));
+    }
     let Some(thread_id) = item.thread_id else {
         return Ok(Decision::Suppress("thread was deleted"));
     };
     Ok(match resolve_tab(conn, thread_id)? {
         None => Decision::Suppress("thread was deleted"),
+        // Every tab notifies for an account set to All, so its mail needn't
+        // wait for the route.
+        Some(RoutedTab::Pending) if choice == AccountNotifications::All => {
+            Decision::Publish(thread_id)
+        }
         Some(RoutedTab::Pending) => Decision::Wait,
-        Some(RoutedTab::Resolved(tab)) if scope_allows(settings, &tab) => {
+        Some(RoutedTab::Resolved(tab)) if scope_allows(settings, choice, &tab) => {
             Decision::Publish(thread_id)
         }
         Some(RoutedTab::Resolved(_)) => Decision::Suppress("outside notification scope"),
@@ -585,8 +594,15 @@ fn still_new(conn: &Connection, message_id: Option<i64>) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Apply the user's notification scope to a resolved tab key.
-fn scope_allows(settings: &Settings, tab: &str) -> bool {
+/// Apply the account's notification choice, else the user's notification
+/// scope, to a resolved tab key.
+fn scope_allows(settings: &Settings, choice: AccountNotifications, tab: &str) -> bool {
+    match choice {
+        AccountNotifications::Off => return false,
+        AccountNotifications::All => return true,
+        AccountNotifications::Important => return tab == "important",
+        AccountNotifications::App => {}
+    }
     match settings.notification_scope.as_str() {
         "all" => true,
         "tabs" => settings
@@ -610,14 +626,19 @@ pub fn next_due_at(conn: &Connection, now: i64) -> Result<Option<i64>> {
 }
 
 /// Shown notifications whose mail is no longer new (see [`STILL_NEW`]):
-/// read, moved out of the Inbox, snoozed or deleted, or its account removed.
-/// So is one shown [`KEEP_MS`] ago, before its row is forgotten.
+/// read, moved out of the Inbox, snoozed or deleted, or its account removed
+/// or set to notify about nothing. So is one shown [`KEEP_MS`] ago, before
+/// its row is forgotten.
 pub fn stale(conn: &Connection, now: i64) -> Result<Withdrawal> {
     let mut stmt = conn.prepare(&format!(
         "SELECT o.id, o.account_id, o.notified_message_id, o.in_summary
          FROM notification_outbox o
          WHERE o.state = 'delivered'
            AND (COALESCE(o.delivered_at, o.created_at) < ?2
+                OR EXISTS (
+                  SELECT 1 FROM accounts muted
+                  WHERE muted.id = o.account_id
+                    AND json_extract(muted.settings_json, '$.notifications') = 'off')
                 OR NOT EXISTS (
                   SELECT 1 FROM messages m JOIN accounts a ON a.id = m.account_id
                   WHERE m.id = o.message_id AND {}))
@@ -872,6 +893,125 @@ mod tests {
         let row = get(c, id).unwrap().unwrap();
         assert_eq!(row.state, "suppressed");
         row.suppression_reason
+    }
+
+    fn set_account_notifications(c: &Connection, value: &str) {
+        c.execute(
+            "UPDATE accounts SET settings_json = json_set(settings_json, '$.notifications', ?1)
+             WHERE id = 1",
+            params![value],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_account_set_to_off_never_notifies() {
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        set_account_notifications(&c, "off");
+        let now = 10 * CHIME_RECENT_MS;
+        let settings = Settings {
+            notification_scope: "all".into(),
+            ..Settings::default()
+        };
+        let (_, person) = testutil::seed_message(&c, "alice@test.dev", "Hi", false);
+        let id = enqueue_at(&c, person, true, now - 1_000).unwrap();
+        let settled = settle_due(&c, &settings, now, 10).unwrap();
+        assert!(settled.claimed.is_empty());
+        assert_eq!(
+            suppression(&c, id).as_deref(),
+            Some("notifications are off for the account")
+        );
+    }
+
+    #[test]
+    fn setting_an_account_to_off_takes_its_notifications_back() {
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        let (_, message_id) = testutil::seed_message(&c, "alice@test.dev", "Hi", false);
+        let id = enqueue_at(&c, message_id, true, 10).unwrap();
+        assert!(try_claim(&c, id, 11).unwrap());
+        assert!(mark_delivered(&c, id, false, 12).unwrap());
+        assert!(stale(&c, 13).unwrap().is_empty());
+        set_account_notifications(&c, "off");
+        let withdrawal = stale(&c, 13).unwrap();
+        assert_eq!(withdrawal.ids, vec![id]);
+        assert_eq!(
+            withdrawal.messages,
+            vec![ShownNotification {
+                account_id: 1,
+                message_id
+            }]
+        );
+    }
+
+    #[test]
+    fn an_account_choice_replaces_the_app_scope() {
+        let now = 10 * CHIME_RECENT_MS;
+        // All: other-tab mail notifies under the app's Important scope, and
+        // mail still waiting for its route doesn't wait.
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        set_account_notifications(&c, "all");
+        let (_, bulk) = testutil::seed_message(&c, "news@test.dev", "Digest", true);
+        let (routing_thread, routing) =
+            testutil::seed_message(&c, "dave@test.dev", "Routing", false);
+        c.execute(
+            "UPDATE threads SET routed_tab = 'pending' WHERE id = ?1",
+            params![routing_thread],
+        )
+        .unwrap();
+        let ids = [bulk, routing].map(|id| enqueue_at(&c, id, false, now - 1_000).unwrap());
+        let settled = settle_due(&c, &Settings::default(), now, 10).unwrap();
+        let claimed: Vec<i64> = settled.claimed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(claimed, ids.to_vec());
+
+        // Important: other-tab mail stays quiet under the app's All scope.
+        let c = testutil::conn();
+        testutil::seed_account(&c);
+        set_account_notifications(&c, "important");
+        let (_, bulk) = testutil::seed_message(&c, "news@test.dev", "Digest", true);
+        let id = enqueue_at(&c, bulk, false, now - 1_000).unwrap();
+        let settings = Settings {
+            notification_scope: "all".into(),
+            ..Settings::default()
+        };
+        assert!(
+            settle_due(&c, &settings, now, 10)
+                .unwrap()
+                .claimed
+                .is_empty()
+        );
+        assert_eq!(
+            suppression(&c, id).as_deref(),
+            Some("outside notification scope")
+        );
+    }
+
+    #[test]
+    fn account_choices_override_the_scope_tab_by_tab() {
+        let settings = Settings::default();
+        assert!(!scope_allows(
+            &settings,
+            AccountNotifications::Off,
+            "important"
+        ));
+        assert!(scope_allows(&settings, AccountNotifications::All, "other"));
+        assert!(scope_allows(
+            &settings,
+            AccountNotifications::Important,
+            "important"
+        ));
+        let all = Settings {
+            notification_scope: "all".into(),
+            ..Settings::default()
+        };
+        assert!(!scope_allows(
+            &all,
+            AccountNotifications::Important,
+            "other"
+        ));
+        assert!(!scope_allows(&all, AccountNotifications::Off, "other"));
     }
 
     #[test]
@@ -1272,9 +1412,17 @@ mod tests {
     #[test]
     fn important_scope_only_notifies_important() {
         let settings = Settings::default();
-        assert!(scope_allows(&settings, "important"));
-        assert!(!scope_allows(&settings, "other"));
-        assert!(!scope_allows(&settings, "split:1"));
+        assert!(scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "important"
+        ));
+        assert!(!scope_allows(&settings, AccountNotifications::App, "other"));
+        assert!(!scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "split:1"
+        ));
     }
 
     #[test]
@@ -1283,9 +1431,17 @@ mod tests {
             notification_scope: "all".into(),
             ..Settings::default()
         };
-        assert!(scope_allows(&settings, "important"));
-        assert!(scope_allows(&settings, "other"));
-        assert!(scope_allows(&settings, "label:7"));
+        assert!(scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "important"
+        ));
+        assert!(scope_allows(&settings, AccountNotifications::App, "other"));
+        assert!(scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "label:7"
+        ));
     }
 
     #[test]
@@ -1295,10 +1451,22 @@ mod tests {
             notification_tabs: vec!["other".into(), "label:7".into()],
             ..Settings::default()
         };
-        assert!(!scope_allows(&settings, "important"));
-        assert!(scope_allows(&settings, "other"));
-        assert!(scope_allows(&settings, "label:7"));
-        assert!(!scope_allows(&settings, "split:1"));
+        assert!(!scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "important"
+        ));
+        assert!(scope_allows(&settings, AccountNotifications::App, "other"));
+        assert!(scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "label:7"
+        ));
+        assert!(!scope_allows(
+            &settings,
+            AccountNotifications::App,
+            "split:1"
+        ));
     }
 
     /// Unread incoming mail in the Inbox that the server received at `at`,

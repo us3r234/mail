@@ -2087,6 +2087,17 @@ impl CoreMailSource {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn set_account_notifications(
+        &self,
+        account_id: i64,
+        choice: flectar_mail_core::models::AccountNotifications,
+    ) -> Result<(), String> {
+        self.core
+            .set_account_notifications(account_id, choice)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn set_account_download(&self, account_id: i64, value: &str) -> Result<(), String> {
         let download = flectar_mail_core::models::DownloadPolicy::from_storage(value)
             .ok_or_else(|| format!("unsupported download setting: {value}"))?;

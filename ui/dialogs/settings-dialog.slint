@@ -727,6 +727,7 @@ export component SettingsDialog inherits Rectangle {
     callback save_account_subscribed_folders_only(int, bool);
     callback save_account_check_interval(int, string);
     callback save_account_push(int, bool);
+    callback save_account_notifications(int, string);
     callback save_account_server_timeout(int, int);
     callback save_account_name(int, string);
     callback save_account_download(int, string);
@@ -3227,6 +3228,7 @@ export component SettingsDialog inherits Rectangle {
                                 // The header, and the server's words about a failure.
                                 private property <length> collapsed-height: account.sync_error != "" ? sync-error.y + sync-error.height + 12px : account-header.height;
                                 private property <length> name-end: name-row.y + name-row.height - self.select-end;
+                                private property <length> notify-end: notify-row.y + notify-row.height - self.select-end;
                                 private property <length> history-end: history-row.y + history-row.height - self.select-end;
                                 private property <length> download-end: self.has-download ? download-row.y + download-row.height - self.select-end : self.history-end;
                                 private property <length> check-end: check-row.y + check-row.height - self.select-end;
@@ -3456,9 +3458,28 @@ export component SettingsDialog inherits Rectangle {
                                                 description-color: root.faint-text;
                                                 committed(name) => { root.save_account_name(account.id, name); }
                                             }
-                                            history-row := SettingsSelectRow {
+                                            notify-row := SettingsSelectRow {
                                                 x: name-row.x;
                                                 y: drop-target.name-end + drop-target.gap - drop-target.select-top;
+                                                width: name-row.width;
+                                                compact: root.compact;
+                                                title: @tr("Notifications");
+                                                compact-description-height: 51px;
+                                                description: account.notifications == "off" ? @tr("This account never notifies, and its mail stays off the app icon's badge.")
+                                                    : account.notifications == "all" ? @tr("Every new message in this account's Inbox notifies.")
+                                                    : account.notifications == "important" ? @tr("Only this account's mail in the Important tab notifies.")
+                                                    : @tr("As set in Notifications.");
+                                                choices: [@tr("App default"), @tr("Important"), @tr("All mail"), @tr("Off")];
+                                                selected-index: account.notifications == "important" ? 1 : account.notifications == "all" ? 2 : account.notifications == "off" ? 3 : 0;
+                                                title-color: root.body-text;
+                                                description-color: root.faint-text;
+                                                selected(index, value) => {
+                                                    root.save_account_notifications(account.id, index == 1 ? "important" : index == 2 ? "all" : index == 3 ? "off" : "app");
+                                                }
+                                            }
+                                            history-row := SettingsSelectRow {
+                                                x: name-row.x;
+                                                y: drop-target.notify-end + drop-target.gap - drop-target.select-top;
                                                 width: name-row.width;
                                                 compact: root.compact;
                                                 title: @tr("Mail history");

@@ -6172,6 +6172,52 @@ pub fn run(platform: PlatformContext) -> Result<(), Box<dyn std::error::Error>> 
     });
 
     let app_weak = app.as_weak();
+    let state_for_notifications = Rc::clone(&state);
+    let runtime_for_notifications = runtime.clone();
+    let ui_task_tx_for_notifications = ui_task_tx.clone();
+    app.on_save_account_notifications(move |account_id, value| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let Some(core) = state_for_notifications.borrow().core.clone() else {
+            app.set_sync_status(UiMessage::plain("Notification settings require local mail data."));
+            return;
+        };
+        let account_id = i64::from(account_id);
+        let Some(choice) =
+            flectar_mail_core::models::AccountNotifications::from_storage(value.as_str())
+        else {
+            return;
+        };
+        let updates = ui_task_tx_for_notifications.clone();
+        runtime_for_notifications.spawn(async move {
+            let message = match core.set_account_notifications(account_id, choice).await {
+                Ok(()) => {
+                    // Recount the badge and settle what's queued by the new choice.
+                    crate::notifications::preferences_changed();
+                    UiMessage::plain("Notification settings updated.")
+                }
+                Err(error) => UiMessage::detail("Could not update notification settings: {}", error),
+            };
+            // Reload either way so the choice shows what was saved.
+            let accounts = core.load_account_snapshot().await.ok();
+            let _ = updates
+                .send(UiTaskUpdate {
+                    message,
+                    accounts,
+                    calendar_connections: None,
+                    carddav_connections: None,
+                    calendar_error: None,
+                    account_removal: None,
+                    clear_account_form: false,
+                    finishes_account_setup: false,
+                    finishes_oauth: false,
+                })
+                .await;
+        });
+    });
+
+    let app_weak = app.as_weak();
     let state_for_server_timeout = Rc::clone(&state);
     let runtime_for_server_timeout = runtime.clone();
     let ui_task_tx_for_server_timeout = ui_task_tx.clone();
